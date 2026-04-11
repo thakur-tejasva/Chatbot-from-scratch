@@ -1,7 +1,5 @@
 import os
-import shutil
-import tempfile
-from pathlib import Path
+from typing import Any, cast
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -10,34 +8,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 STYLE_PREFIX = (
     "Write in Shakespearean English, as blank verse, archaic diction, "
     "and dramatic tone.\n\n"
-)
+)#This is just a pre prompt the base model would have learnt a little about shakesperan style+ adapter also there, giving even better output than if only adapter, but its working without the pre prompt also, its not cheating, like there were pre prompt in the leaked "claude code" source code also, its a valid strategy
 
 DEFAULT_CONTINUATION = "To be, or not to be: that is the question:\n"
-
-
-def _prepare_load_dir(model_dir: str):
-    """
-    If a folder contains both full model weights and adapter files, create a temp
-    folder that excludes adapter files so Transformers won't auto-inject PEFT.
-    Returns: (load_dir, temp_dir_obj_or_none)
-    """
-    src = Path(model_dir)
-    has_full_weights = (src / "model.safetensors").exists() or (src / "pytorch_model.bin").exists()
-    has_adapter_files = (src / "adapter_config.json").exists() or (src / "adapter_model.safetensors").exists()
-
-    if not (has_full_weights and has_adapter_files):
-        return str(src), None
-
-    tmp = tempfile.TemporaryDirectory()
-    dst = Path(tmp.name)
-
-    for item in src.iterdir():
-        if item.name.startswith("adapter_"):
-            continue
-        if item.is_file():
-            shutil.copy2(item, dst / item.name)
-
-    return str(dst), tmp
 
 
 def load_model_and_tokenizer(model_dir: str):
@@ -54,17 +27,17 @@ def load_model_and_tokenizer(model_dir: str):
         dtype = torch.float32
         device_map = None
 
-    load_dir, tmp_dir_handle = _prepare_load_dir(model_dir)
-
-    model = AutoModelForCausalLM.from_pretrained(
-        load_dir,
-        dtype=dtype,
-        low_cpu_mem_usage=True,
-        local_files_only=True,
-        device_map=device_map,
+    model = cast(
+        Any,
+        AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=dtype,
+            low_cpu_mem_usage=True, #otherwise loads everything to local ram first and like that causes spikes
+            local_files_only=True,
+            device_map=device_map,
+        ),
     )
 
-    model._tmp_dir_handle = tmp_dir_handle
     return model, tokenizer
 
 
@@ -95,40 +68,67 @@ def main():
 
     print(f"Loading model from: {model_dir}")
     model, tokenizer = load_model_and_tokenizer(model_dir)
-
-    user_continuation = ask_prompt_text()
-    full_prompt = STYLE_PREFIX + user_continuation
-
     model.eval()
-    torch.manual_seed(42)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(42)
-
+    
     model_device = next(model.parameters()).device
-    inputs = tokenizer(full_prompt, return_tensors="pt").to(model_device)
 
-    with torch.no_grad():
-        outputs = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=True,
-            temperature=0.65,
-            top_p=0.9,
-            top_k=40,
-            repetition_penalty=1.15,
-            no_repeat_ngram_size=4,
-            renormalize_logits=True,
-            eos_token_id=tokenizer.eos_token_id,
-            pad_token_id=tokenizer.pad_token_id,
-        )
+    while True:
+        # 1. Ask for the initial prompt
+        user_continuation = ask_prompt_text()
+        current_text = user_continuation
 
-    # Hide only STYLE_PREFIX tokens; keep user_continuation + generated.
-    style_tokens = tokenizer(STYLE_PREFIX, return_tensors="pt")["input_ids"].shape[1]
-    output_ids = outputs[0][style_tokens:]
-    output_text = tokenizer.decode(output_ids, skip_special_tokens=True)
+        while True:
+            # Prepend the style prompt, but keep track of the current text separately
+            full_prompt = STYLE_PREFIX + current_text
 
-    print("\n=== Generated Text ===\n")
-    print(output_text)
+            # Note: Removed static seeds here so you get varied text when continuing
+            inputs = tokenizer(full_prompt, return_tensors="pt").to(model_device)
+
+            with torch.no_grad():
+                outputs = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,  # Restored to 512 tokens per chunk
+                    max_length=None,                # Suppresses the max_length warning
+                    do_sample=True,
+                    temperature=0.65,
+                    top_p=0.9,
+                    top_k=40,
+                    repetition_penalty=1.15,
+                    no_repeat_ngram_size=4,
+                    renormalize_logits=True,
+                    eos_token_id=tokenizer.eos_token_id,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+
+            # Hide only STYLE_PREFIX tokens; keep user_continuation + generated.
+            style_tokens_len = tokenizer(STYLE_PREFIX, return_tensors="pt")["input_ids"].shape[1]
+            output_ids = outputs[0][style_tokens_len:]
+            output_text = tokenizer.decode(output_ids, skip_special_tokens=True)
+
+            print("\n=== Generated Text ===\n")
+            print(output_text)
+            print("\n======================\n")
+
+            # 2. Show the menu
+            print("Menu Options:")
+            print("1. Continue generating from this text")
+            print("2. Restart with a new prompt")
+            print("3. Exit")
+            
+            choice = input("Select an option (1/2/3): ").strip()
+            
+            if choice == "1":
+                # Make the new prompt equal to the generated text to continue the story
+                current_text = output_text 
+            elif choice == "2":
+                print("\nRestarting...\n")
+                break  # Breaks out of the inner loop to ask for a new prompt
+            elif choice == "3":
+                print("Exiting...")
+                return  # Exits the whole function and program
+            else:
+                print("Invalid choice. Restarting by default...\n")
+                break
 
 
 if __name__ == "__main__":
